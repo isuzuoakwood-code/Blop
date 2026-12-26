@@ -1,0 +1,278 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Write source
+        run: |
+          mkdir -p src/main/java/com/study/lock
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'studylock'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+            namespace 'com.study.lock'
+            compileSdk 35
+            defaultConfig {
+              applicationId 'com.study.lock'
+              minSdk 26
+              targetSdk 33
+              versionCode 1
+              versionName '1.0'
+            }
+          }
+          EOF
+
+          cat > src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"/>
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <queries>
+              <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
+              <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.HOME"/></intent>
+            </queries>
+            <application android:label="ล็อกเรียน" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".LockService"/>
+            </application>
+          </manifest>
+          EOF
+
+          cat > src/main/java/com/study/lock/MainActivity.java <<'EOF'
+          package com.study.lock;
+
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.widget.*;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+            final Handler h = new Handler(Looper.getMainLooper());
+            SharedPreferences p;
+            LinearLayout box;
+            TextView status;
+            boolean locked;
+
+            final Runnable tick = new Runnable() {
+              public void run() {
+                long left = p.getLong("end", 0) - System.currentTimeMillis();
+                if (locked && left <= 0) draw();
+                if (locked) status.setText(String.format("ตั้งใจเรียนนะ\nเหลือ %02d:%02d:%02d",
+                    left / 3600000, left / 60000 % 60, left / 1000 % 60));
+                h.postDelayed(this, 1000);
+              }
+            };
+
+            protected void onResume() {
+              super.onResume();
+              p = getSharedPreferences("lock", 0);
+              draw();
+              h.removeCallbacks(tick);
+              h.post(tick);
+            }
+
+            protected void onPause() {
+              super.onPause();
+              h.removeCallbacks(tick);
+            }
+
+            void draw() {
+              locked = System.currentTimeMillis() < p.getLong("end", 0);
+              box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              box.setPadding(48, 96, 48, 48);
+              ScrollView s = new ScrollView(this);
+              s.addView(box);
+              setContentView(s);
+              status = new TextView(this);
+              status.setTextSize(28);
+              status.setPadding(0, 0, 0, 48);
+              box.addView(status);
+              if (!locked) {
+                status.setText("ล็อกเรียน");
+                button("1. อนุญาตการเข้าถึงข้อมูลการใช้งาน", () ->
+                    startActivity(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)));
+                button("2. อนุญาตให้แสดงทับแอปอื่น", () ->
+                    startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + getPackageName()))));
+                button("3. เลือกแอปที่ใช้เรียน", this::pick);
+                button("4. ตั้งเวลาแล้วเริ่ม", this::setTime);
+              } else {
+                startForegroundService(new Intent(this, LockService.class));
+                PackageManager pm = getPackageManager();
+                for (String pkg : p.getStringSet("allow", new HashSet<>())) {
+                  Intent i = pm.getLaunchIntentForPackage(pkg);
+                  if (i == null) continue;
+                  try {
+                    button(pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString(),
+                        () -> startActivity(i));
+                  } catch (PackageManager.NameNotFoundException e) {}
+                }
+                button("โทรศัพท์", () -> startActivity(new Intent(Intent.ACTION_DIAL)));
+              }
+            }
+
+            void button(String text, Runnable action) {
+              Button b = new Button(this);
+              b.setText(text);
+              b.setOnClickListener(v -> action.run());
+              box.addView(b);
+            }
+
+            void toast(String text) {
+              Toast.makeText(this, text, Toast.LENGTH_LONG).show();
+            }
+
+            void pick() {
+              PackageManager pm = getPackageManager();
+              List<ResolveInfo> apps = pm.queryIntentActivities(
+                  new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0);
+              apps.sort(new ResolveInfo.DisplayNameComparator(pm));
+              String[] names = new String[apps.size()];
+              String[] ids = new String[apps.size()];
+              boolean[] on = new boolean[apps.size()];
+              Set<String> allow = new HashSet<>(p.getStringSet("allow", new HashSet<>()));
+              for (int n = 0; n < ids.length; n++) {
+                names[n] = apps.get(n).loadLabel(pm).toString();
+                ids[n] = apps.get(n).activityInfo.packageName;
+                on[n] = allow.contains(ids[n]);
+              }
+              new AlertDialog.Builder(this).setTitle("แอปที่ใช้เรียน")
+                  .setMultiChoiceItems(names, on, (d, n, c) -> {
+                    if (c) allow.add(ids[n]); else allow.remove(ids[n]);
+                  })
+                  .setPositiveButton("ตกลง", (d, w) -> p.edit().putStringSet("allow", allow).apply())
+                  .show();
+            }
+
+            void setTime() {
+              AppOpsManager ops = getSystemService(AppOpsManager.class);
+              boolean usage = ops.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS,
+                  android.os.Process.myUid(), getPackageName()) == AppOpsManager.MODE_ALLOWED;
+              if (!usage || !Settings.canDrawOverlays(this)) {
+                toast("ทำข้อ 1 และ 2 ก่อน");
+                return;
+              }
+              new TimePickerDialog(this, (v, hour, min) -> {
+                Calendar c = Calendar.getInstance();
+                c.set(Calendar.HOUR_OF_DAY, hour);
+                c.set(Calendar.MINUTE, min);
+                c.set(Calendar.SECOND, 0);
+                if (c.getTimeInMillis() <= System.currentTimeMillis()) c.add(Calendar.DATE, 1);
+                long end = c.getTimeInMillis();
+                long mins = (end - System.currentTimeMillis()) / 60000;
+                if (mins > 720) {
+                  toast("ล็อกได้ไม่เกิน 12 ชั่วโมง");
+                  return;
+                }
+                new AlertDialog.Builder(this)
+                    .setMessage(String.format("ล็อกถึง %02d:%02d (อีก %d ชม. %d นาที) ยืนยันไหม",
+                        hour, min, mins / 60, mins % 60))
+                    .setPositiveButton("ตกลง", (d, w) -> {
+                      p.edit().putLong("end", end).apply();
+                      draw();
+                    })
+                    .setNegativeButton("ยกเลิก", null)
+                    .show();
+              }, 21, 0, true).show();
+            }
+          }
+          EOF
+
+          cat > src/main/java/com/study/lock/LockService.java <<'EOF'
+          package com.study.lock;
+
+          import android.app.*;
+          import android.app.usage.*;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.os.*;
+          import android.telecom.TelecomManager;
+          import java.util.*;
+
+          public class LockService extends Service {
+            final Handler h = new Handler(Looper.getMainLooper());
+            String app = "";
+
+            final Runnable tick = new Runnable() {
+              public void run() {
+                SharedPreferences p = getSharedPreferences("lock", 0);
+                long now = System.currentTimeMillis();
+                if (now >= p.getLong("end", 0)) {
+                  stopSelf();
+                  return;
+                }
+                UsageEvents events = getSystemService(UsageStatsManager.class).queryEvents(now - 5000, now);
+                UsageEvents.Event e = new UsageEvents.Event();
+                while (events.getNextEvent(e))
+                  if (e.getEventType() == UsageEvents.Event.MOVE_TO_FOREGROUND) app = e.getPackageName();
+                if (blocked(app, p))
+                  startActivity(new Intent(LockService.this, MainActivity.class)
+                      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                h.postDelayed(this, 700);
+              }
+            };
+
+            boolean blocked(String pkg, SharedPreferences p) {
+              if (pkg.equals(getPackageName()) || pkg.equals("com.android.settings")
+                  || pkg.equals(getSystemService(TelecomManager.class).getDefaultDialerPackage())
+                  || p.getStringSet("allow", new HashSet<>()).contains(pkg)) return false;
+              PackageManager pm = getPackageManager();
+              ResolveInfo home = pm.resolveActivity(
+                  new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),
+                  PackageManager.MATCH_DEFAULT_ONLY);
+              return pm.getLaunchIntentForPackage(pkg) != null
+                  || (home != null && pkg.equals(home.activityInfo.packageName));
+            }
+
+            public int onStartCommand(Intent intent, int flags, int id) {
+              getSystemService(NotificationManager.class).createNotificationChannel(
+                  new NotificationChannel("lock", "lock", NotificationManager.IMPORTANCE_LOW));
+              startForeground(1, new Notification.Builder(this, "lock")
+                  .setSmallIcon(android.R.drawable.ic_lock_lock)
+                  .setContentTitle("กำลังล็อกเรียน")
+                  .build());
+              h.removeCallbacks(tick);
+              h.post(tick);
+              return START_STICKY;
+            }
+
+            public IBinder onBind(Intent intent) {
+              return null;
+            }
+
+            public void onDestroy() {
+              h.removeCallbacks(tick);
+            }
+          }
+          EOF
+
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: studylock
+          path: build/outputs/apk/debug/*.apk
+          
